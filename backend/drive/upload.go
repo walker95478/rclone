@@ -13,15 +13,21 @@ package drive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/multipart"
+	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
 	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -30,7 +36,217 @@ import (
 const (
 	// statusResumeIncomplete is the code returned by the Google uploader when the transfer is not yet complete.
 	statusResumeIncomplete = 308
+	// maxUnstructured429RetryAfter caps how long an upload will wait for a bare
+	// HTTP 429 Retry-After header before failing without retrying early.
+	maxUnstructured429RetryAfter      = 5 * time.Minute
+	defaultUnstructured429BaseBackoff = time.Second
+	unstructured429MaxShift           = 4
 )
+
+type retryAfterStatus int
+
+const (
+	retryAfterNone retryAfterStatus = iota
+	retryAfterValid
+	retryAfterTooLong
+)
+
+func isUnstructured429(err error) (*googleapi.Error, bool) {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) && gerr.Code == http.StatusTooManyRequests && len(gerr.Errors) == 0 {
+		return gerr, true
+	}
+	return nil, false
+}
+
+// parseRetryAfter parses a Retry-After header against now and classifies it as
+// missing/invalid, a valid delay within maxUnstructured429RetryAfter, or an
+// excessively long delay that must not be retried early.
+func parseRetryAfter(header http.Header, now time.Time) (time.Duration, retryAfterStatus) {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return 0, retryAfterNone
+	}
+	digitsOnly := true
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			digitsOnly = false
+			break
+		}
+	}
+	if digitsOnly {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return 0, retryAfterTooLong
+			}
+			return 0, retryAfterNone
+		}
+		if seconds <= 0 {
+			return 0, retryAfterNone
+		}
+		if seconds > int64(math.MaxInt64/time.Second) {
+			return 0, retryAfterTooLong
+		}
+		delay := time.Duration(seconds) * time.Second
+		if delay > maxUnstructured429RetryAfter {
+			return delay, retryAfterTooLong
+		}
+		return delay, retryAfterValid
+	}
+	if t, err := http.ParseTime(value); err == nil && t.After(now) {
+		delay := t.Sub(now)
+		if delay > maxUnstructured429RetryAfter {
+			return delay, retryAfterTooLong
+		}
+		return delay, retryAfterValid
+	}
+	return 0, retryAfterNone
+}
+
+func unstructured429Backoff(attempt int, base time.Duration, randInt63n func(int64) int64) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if base <= 0 {
+		base = defaultUnstructured429BaseBackoff
+	}
+	shift := min(attempt-1, unstructured429MaxShift)
+	delay := base << uint(shift)
+	if randInt63n != nil {
+		delay += time.Duration(randInt63n(int64(base)))
+	}
+	return delay
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (f *Fs) clampUnstructured429Delay(delay time.Duration) time.Duration {
+	if minSleep := time.Duration(f.opt.PacerMinSleep); minSleep > 0 && delay < minSleep {
+		return minSleep
+	}
+	return delay
+}
+
+func (f *Fs) excessiveRetryAfterError(gerr *googleapi.Error, delay time.Duration) error {
+	if delay > 0 {
+		fs.Errorf(f, "Received HTTP 429 with Retry-After %v exceeding maximum %v: %v", delay, maxUnstructured429RetryAfter, gerr)
+		return fserrors.NoRetryError(fserrors.NoLowLevelRetryError(fmt.Errorf("unstructured HTTP 429 Retry-After %v exceeds maximum %v: %w", delay, maxUnstructured429RetryAfter, gerr)))
+	}
+	fs.Errorf(f, "Received HTTP 429 with Retry-After exceeding maximum %v: %v", maxUnstructured429RetryAfter, gerr)
+	return fserrors.NoRetryError(fserrors.NoLowLevelRetryError(fmt.Errorf("unstructured HTTP 429 Retry-After exceeds maximum %v: %w", maxUnstructured429RetryAfter, gerr)))
+}
+
+// singleShotUploadCall runs a non-replayable upload request once through
+// f.pacer.CallNoRetry. For bare HTTP 429 responses it avoids pacerInvoker's
+// RetryError wrapper so operations.Copy can honour Retry-After with context
+// cancellation instead of retrying immediately.
+func (f *Fs) singleShotUploadCall(ctx context.Context, fn func() error) error {
+	var u429Err error
+	err := f.pacer.CallNoRetry(func() (bool, error) {
+		err := fn()
+		if err == nil {
+			return false, nil
+		}
+		if fserrors.ContextError(ctx, &err) {
+			return false, err
+		}
+		if gerr, ok := isUnstructured429(err); ok {
+			delay, status := parseRetryAfter(gerr.Header, time.Now())
+			if status == retryAfterTooLong {
+				u429Err = f.excessiveRetryAfterError(gerr, delay)
+				return false, nil
+			}
+			if status != retryAfterValid {
+				delay = unstructured429Backoff(1, defaultUnstructured429BaseBackoff, rand.Int63n)
+			}
+			delay = f.clampUnstructured429Delay(delay)
+			// Wrap gerr with NoLowLevelRetryError so fserrors.ShouldRetry's
+			// error-string matching cannot short-circuit operations.Copy's
+			// pacer.IsRetryAfter handling.
+			u429Err = pacer.RetryAfterError(fserrors.NoLowLevelRetryError(gerr), delay)
+			return false, nil
+		}
+		return f.shouldRetry(ctx, err)
+	})
+	if u429Err != nil {
+		return u429Err
+	}
+	return err
+}
+
+// uploadCall executes a replayable resumable-upload step with up to
+// --low-level-retries attempts. Bare HTTP 429 responses wait outside the shared
+// pacer (releasing connection tokens and respecting context cancellation) and
+// return a non-RetryError once exhausted so operations.Copy will not restart
+// the entire file from byte 0.
+func (f *Fs) uploadCall(ctx context.Context, baseBackoff time.Duration, fn func() (bool, error)) error {
+	maxTries := max(fs.GetConfig(ctx).LowLevelRetries, 1)
+	u429Attempt := 0
+	for try := 1; try <= maxTries; try++ {
+		var (
+			callRetry bool
+			u429      *googleapi.Error
+		)
+		err := f.pacer.CallNoRetry(func() (bool, error) {
+			done, err := fn()
+			if done {
+				return false, nil
+			}
+			if fserrors.ContextError(ctx, &err) {
+				return false, err
+			}
+			if gerr, ok := isUnstructured429(err); ok {
+				u429 = gerr
+				return false, nil
+			}
+			retry, retryErr := f.shouldRetry(ctx, err)
+			callRetry = retry
+			return retry, retryErr
+		})
+		if u429 != nil {
+			delay, status := parseRetryAfter(u429.Header, time.Now())
+			if status == retryAfterTooLong {
+				return f.excessiveRetryAfterError(u429, delay)
+			}
+			if try >= maxTries {
+				if status == retryAfterValid {
+					return fserrors.NoRetryError(fserrors.NoLowLevelRetryError(u429))
+				}
+				return fserrors.NoLowLevelRetryError(u429)
+			}
+			u429Attempt++
+			if status != retryAfterValid {
+				delay = unstructured429Backoff(u429Attempt, baseBackoff, rand.Int63n)
+			}
+			delay = f.clampUnstructured429Delay(delay)
+			fs.Debugf(f, "Unstructured HTTP 429 during upload (attempt %d/%d), sleeping for %v before retry", try, maxTries, delay)
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return err
+			}
+			continue
+		}
+		if err == nil || !callRetry || try >= maxTries {
+			return err
+		}
+	}
+	return nil
+}
 
 // resumableUpload is used by the generated APIs to provide resumable uploads.
 // It is not used by developers directly.
@@ -47,6 +263,8 @@ type resumableUpload struct {
 	ContentLength int64
 	// Return value
 	ret *drive.File
+	// baseBackoff overrides defaultUnstructured429BaseBackoff in unit tests when positive.
+	baseBackoff time.Duration
 }
 
 // Upload the io.Reader in of size bytes with contentType and info
@@ -70,7 +288,7 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 	urls += "?" + params.Encode()
 	var res *http.Response
 	var err error
-	err = f.pacerCall(ctx, func() (bool, error) {
+	err = f.uploadCall(ctx, defaultUnstructured429BaseBackoff, func() (bool, error) {
 		var body io.Reader
 		body, err = googleapi.WithoutDataWrapper.JSONReader(info)
 		if err != nil {
@@ -94,7 +312,7 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 			defer googleapi.CloseBody(res)
 			err = googleapi.CheckResponse(res)
 		}
-		return f.shouldRetry(ctx, err)
+		return err == nil && ctx.Err() == nil, err
 	})
 	if err != nil {
 		return nil, err
@@ -204,15 +422,13 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 		}
 
 		// Transfer the chunk
-		err = rx.f.pacerCall(ctx, func() (bool, error) {
+		err = rx.f.uploadCall(ctx, rx.baseBackoff, func() (bool, error) {
 			fs.Debugf(rx.remote, "Sending chunk %d length %d", start, reqSize)
 			StatusCode, err = rx.transferChunk(ctx, start, rw, reqSize)
-			again, err := rx.f.shouldRetry(ctx, err)
 			if StatusCode == statusResumeIncomplete || StatusCode == http.StatusCreated || StatusCode == http.StatusOK {
-				again = false
-				err = nil
+				return true, nil
 			}
-			return again, err
+			return false, err
 		})
 		closeErr := rw.Close()
 		if err != nil {
