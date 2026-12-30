@@ -940,6 +940,38 @@ func (f *Fs) Features() *fs.Features {
 	return f.features
 }
 
+// parseRetryAfter returns the positive delay requested by a Retry-After header.
+func parseRetryAfter(header http.Header, now time.Time) (time.Duration, bool) {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return 0, false
+	}
+	digitsOnly := true
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			digitsOnly = false
+			break
+		}
+	}
+	if digitsOnly {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		delay := time.Duration(seconds) * time.Second
+		if seconds <= 0 || delay <= 0 || delay/time.Second != time.Duration(seconds) {
+			return 0, false
+		}
+		return delay, true
+	}
+	if t, err := http.ParseTime(value); err == nil {
+		if delay := t.Sub(now); delay > 0 {
+			return delay, true
+		}
+	}
+	return 0, false
+}
+
 // shouldRetry determines whether a given err rates being retried
 func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
 	if fserrors.ContextError(ctx, &err) {
@@ -975,6 +1007,12 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
 				fs.Errorf(f, "Received Shared Drive file limit error: %v", err)
 				return false, fserrors.FatalError(err)
 			}
+		} else if gerr.Code == http.StatusTooManyRequests {
+			// Google may answer with a bare HTML 429 that has no structured error details.
+			if retryAfter, ok := parseRetryAfter(gerr.Header, time.Now()); ok {
+				return true, pacer.RetryAfterError(err, retryAfter)
+			}
+			return true, err
 		}
 	}
 	return false, err

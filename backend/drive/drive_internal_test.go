@@ -964,3 +964,408 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
 	require.Equal(t, listREntry{id: "folder", path: "folder"}, got)
 	wg.Done()
 }
+
+const unstructured429HTML = "<!DOCTYPE html><html><body>" +
+	"<h1>429 Too Many Requests</h1>" +
+	"<p>Sorry, automated queries are not allowed.</p></body></html>"
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)
+	header := func(value string) http.Header {
+		return http.Header{"Retry-After": {value}}
+	}
+	for _, test := range []struct {
+		name   string
+		header http.Header
+		want   time.Duration
+		wantOK bool
+	}{
+		{"nil header", nil, 0, false},
+		{"empty header", http.Header{}, 0, false},
+		{"empty value", header(""), 0, false},
+		{"whitespace value", header(" \t "), 0, false},
+		{"positive seconds", header("5"), 5 * time.Second, true},
+		{"seconds with surrounding whitespace", header(" 12 "), 12 * time.Second, true},
+		{"zero seconds", header("0"), 0, false},
+		{"negative seconds", header("-3"), 0, false},
+		{"leading plus sign", header("+5"), 0, false},
+		{"seconds duration overflow", header("99999999999"), 0, false},
+		{"seconds int64 overflow", header("99999999999999999999999"), 0, false},
+		{"future HTTP-date", header(now.Add(90 * time.Second).Format(http.TimeFormat)), 90 * time.Second, true},
+		{"past HTTP-date", header(now.Add(-time.Minute).Format(http.TimeFormat)), 0, false},
+		{"HTTP-date equal to now", header(now.Format(http.TimeFormat)), 0, false},
+		{"invalid value", header("soon"), 0, false},
+		{"fractional seconds", header("1.5"), 0, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(test.header, now)
+			assert.Equal(t, test.want, got)
+			assert.Equal(t, test.wantOK, ok)
+		})
+	}
+}
+
+func TestShouldRetryUnstructured429(t *testing.T) {
+	ctx := context.Background()
+	err429 := &googleapi.Error{Code: http.StatusTooManyRequests, Body: unstructured429HTML}
+	require.False(t, fserrors.ShouldRetry(err429), "a bare 429 must reach the drive-specific retry logic")
+
+	for _, stopOnUploadLimit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopOnUploadLimit=%v", stopOnUploadLimit), func(t *testing.T) {
+			f := &Fs{}
+			f.opt.StopOnUploadLimit = stopOnUploadLimit
+			retry, gotErr := f.shouldRetry(ctx, err429)
+			assert.True(t, retry)
+			assert.Equal(t, err429, gotErr)
+			_, isRetryAfter := pacer.IsRetryAfter(gotErr)
+			assert.False(t, isRetryAfter)
+		})
+	}
+
+	t.Run("403 with the same HTML is not retried", func(t *testing.T) {
+		err403 := &googleapi.Error{Code: http.StatusForbidden, Body: unstructured429HTML}
+		f := &Fs{}
+		retry, gotErr := f.shouldRetry(ctx, err403)
+		assert.False(t, retry)
+		assert.Equal(t, err403, gotErr)
+	})
+}
+
+func TestShouldRetryUnstructured429RetryAfter(t *testing.T) {
+	ctx := context.Background()
+	calc := pacer.NewGoogleDrive()
+
+	t.Run("delay-seconds", func(t *testing.T) {
+		err := &googleapi.Error{
+			Code:   http.StatusTooManyRequests,
+			Body:   unstructured429HTML,
+			Header: http.Header{"Retry-After": {"7"}},
+		}
+		f := &Fs{}
+		retry, gotErr := f.shouldRetry(ctx, err)
+		require.True(t, retry)
+		assert.ErrorIs(t, gotErr, err)
+		delay, ok := pacer.IsRetryAfter(gotErr)
+		require.True(t, ok)
+		assert.Equal(t, 7*time.Second, delay)
+		assert.Equal(t, delay, calc.Calculate(pacer.State{ConsecutiveRetries: 1, LastError: gotErr}))
+	})
+
+	t.Run("HTTP-date", func(t *testing.T) {
+		retryAt := time.Now().Add(10 * time.Second).UTC().Truncate(time.Second)
+		err := &googleapi.Error{
+			Code:   http.StatusTooManyRequests,
+			Body:   unstructured429HTML,
+			Header: http.Header{"Retry-After": {retryAt.Format(http.TimeFormat)}},
+		}
+		f := &Fs{}
+		before := time.Now()
+		retry, gotErr := f.shouldRetry(ctx, err)
+		after := time.Now()
+		require.True(t, retry)
+		assert.ErrorIs(t, gotErr, err)
+		delay, ok := pacer.IsRetryAfter(gotErr)
+		require.True(t, ok)
+		assert.True(t, delay > 0, "expected a positive delay, got %v", delay)
+		assert.True(t, delay >= retryAt.Sub(after), "delay %v is shorter than the Retry-After date allows", delay)
+		assert.True(t, delay <= retryAt.Sub(before), "delay %v is longer than the Retry-After date allows", delay)
+		assert.Equal(t, delay, calc.Calculate(pacer.State{ConsecutiveRetries: 1, LastError: gotErr}))
+	})
+}
+
+func TestShouldRetryUnstructured429InvalidRetryAfter(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	for _, test := range []struct {
+		name   string
+		header string
+	}{
+		{"zero seconds", "0"},
+		{"negative seconds", "-3"},
+		{"past HTTP-date", now.Add(-time.Minute).UTC().Format(http.TimeFormat)},
+		{"malformed", "not-a-delay"},
+		{"whitespace only", "   "},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := &googleapi.Error{
+				Code:   http.StatusTooManyRequests,
+				Body:   unstructured429HTML,
+				Header: http.Header{"Retry-After": {test.header}},
+			}
+			f := &Fs{}
+			retry, gotErr := f.shouldRetry(ctx, err)
+			assert.True(t, retry)
+			assert.Equal(t, err, gotErr)
+			_, isRetryAfter := pacer.IsRetryAfter(gotErr)
+			assert.False(t, isRetryAfter)
+			backoff := pacer.NewGoogleDrive().Calculate(pacer.State{ConsecutiveRetries: 1, LastError: gotErr})
+			assert.True(t, backoff >= time.Second && backoff < 2*time.Second, "expected exponential backoff, got %v", backoff)
+		})
+	}
+}
+
+func TestShouldRetryContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := &Fs{}
+
+	t.Run("nil error", func(t *testing.T) {
+		retry, err := f.shouldRetry(ctx, nil)
+		assert.False(t, retry)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("unstructured 429", func(t *testing.T) {
+		err429 := &googleapi.Error{Code: http.StatusTooManyRequests, Body: unstructured429HTML}
+		retry, err := f.shouldRetry(ctx, err429)
+		assert.False(t, retry)
+		// fserrors.ContextError only substitutes ctx.Err() when err is nil.
+		assert.Equal(t, err429, err)
+		_, isRetryAfter := pacer.IsRetryAfter(err)
+		assert.False(t, isRetryAfter)
+	})
+}
+
+func TestShouldRetryStructuredErrors(t *testing.T) {
+	ctx := context.Background()
+	structured429 := func(reason, message string) *googleapi.Error {
+		return &googleapi.Error{
+			Code:   http.StatusTooManyRequests,
+			Errors: []googleapi.ErrorItem{{Reason: reason, Message: message}},
+			Header: http.Header{"Retry-After": {"30"}},
+		}
+	}
+	check := func(t *testing.T, f *Fs, err error, wantRetry, wantFatal bool) {
+		t.Helper()
+		retry, gotErr := f.shouldRetry(ctx, err)
+		assert.Equal(t, wantRetry, retry)
+		if wantFatal {
+			assert.True(t, fserrors.IsFatalError(gotErr))
+			assert.ErrorIs(t, gotErr, err)
+		} else {
+			assert.Equal(t, err, gotErr)
+		}
+	}
+
+	t.Run("429 quotaExceeded with upload limit stops", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnUploadLimit = true
+		check(t, f, structured429("quotaExceeded", ""), false, true)
+	})
+	t.Run("429 dailyLimitExceeded is not retried", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnUploadLimit = true
+		check(t, f, structured429("dailyLimitExceeded", ""), false, false)
+	})
+	t.Run("429 userRateLimitExceeded with upload limit stops", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnUploadLimit = true
+		check(t, f, structured429("userRateLimitExceeded", "User rate limit exceeded."), false, true)
+	})
+	t.Run("429 downloadQuotaExceeded with download limit stops", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnDownloadLimit = true
+		check(t, f, structured429("downloadQuotaExceeded", ""), false, true)
+	})
+	t.Run("429 teamDriveFileLimitExceeded with upload limit stops", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnUploadLimit = true
+		check(t, f, structured429("teamDriveFileLimitExceeded", ""), false, true)
+	})
+	t.Run("429 storageQuotaExceeded with upload limit stops", func(t *testing.T) {
+		f := &Fs{}
+		f.opt.StopOnUploadLimit = true
+		check(t, f, structured429("storageQuotaExceeded", ""), false, true)
+	})
+	t.Run("429 structured rate limit still retries", func(t *testing.T) {
+		f := &Fs{}
+		check(t, f, structured429("rateLimitExceeded", ""), true, false)
+	})
+	t.Run("404 not found", func(t *testing.T) {
+		err := &googleapi.Error{Code: http.StatusNotFound, Header: http.Header{"Retry-After": {"30"}}}
+		f := &Fs{}
+		check(t, f, err, false, false)
+	})
+	t.Run("410 gone", func(t *testing.T) {
+		err := &googleapi.Error{Code: http.StatusGone, Header: http.Header{"Retry-After": {"30"}}}
+		f := &Fs{}
+		check(t, f, err, false, false)
+	})
+}
+
+func TestResumableUploadUnstructured429Retry(t *testing.T) {
+	content := []byte("abcdefghijkl")
+	const chunkSize = 4
+
+	type chunkRequest struct {
+		contentRange string
+		body         []byte
+	}
+	var (
+		mu         stdsync.Mutex
+		requests   []chunkRequest
+		assembled  = make([]byte, len(content))
+		handlerErr error
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			mu.Lock()
+			handlerErr = err
+			mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		contentRange := r.Header.Get("Content-Range")
+		requests = append(requests, chunkRequest{contentRange: contentRange, body: body})
+		if len(requests) == 2 {
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(unstructured429HTML))
+			return
+		}
+		var start, end, total int64
+		if n, err := fmt.Sscanf(contentRange, "bytes %d-%d/%d", &start, &end, &total); err != nil || n != 3 {
+			handlerErr = fmt.Errorf("unexpected Content-Range %q", contentRange)
+			http.Error(w, handlerErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if total != int64(len(content)) || start < 0 || end < start || end >= total || int64(len(body)) != end-start+1 {
+			handlerErr = fmt.Errorf("invalid chunk %q with %d bytes", contentRange, len(body))
+			http.Error(w, handlerErr.Error(), http.StatusBadRequest)
+			return
+		}
+		copy(assembled[start:end+1], body)
+		if end+1 == total {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"fake-id","name":"remote"}`))
+			return
+		}
+		w.WriteHeader(statusResumeIncomplete)
+	}))
+	defer server.Close()
+
+	f := newUploadRetryTestFs(server.Client(), chunkSize, 0)
+	rx := &resumableUpload{
+		f:             f,
+		remote:        "remote",
+		URI:           server.URL,
+		Media:         bytes.NewReader(content),
+		MediaType:     "application/octet-stream",
+		ContentLength: int64(len(content)),
+	}
+	info, err := rx.Upload(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	assert.Equal(t, "fake-id", info.Id)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NoError(t, handlerErr)
+	require.Len(t, requests, 4)
+	wantRanges := []string{"bytes 0-3/12", "bytes 4-7/12", "bytes 4-7/12", "bytes 8-11/12"}
+	for i, want := range wantRanges {
+		assert.Equal(t, want, requests[i].contentRange, "request %d", i)
+	}
+	assert.Equal(t, content[:4], requests[0].body)
+	assert.Equal(t, content[4:8], requests[1].body)
+	assert.Equal(t, content[4:8], requests[2].body)
+	assert.Equal(t, content[8:12], requests[3].body)
+	assert.Equal(t, content, assembled)
+}
+
+func TestResumableUploadUnstructured429RetryLimit(t *testing.T) {
+	content := []byte("abcdefghijklmnop")
+	const chunkSize = 8
+	const maxAttempts = 2
+
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(unstructured429HTML))
+	}))
+	defer server.Close()
+
+	f := newUploadRetryTestFs(server.Client(), chunkSize, maxAttempts)
+	rx := &resumableUpload{
+		f:             f,
+		remote:        "remote",
+		URI:           server.URL,
+		Media:         bytes.NewReader(content),
+		MediaType:     "application/octet-stream",
+		ContentLength: int64(len(content)),
+	}
+	info, err := rx.Upload(context.Background())
+	require.Error(t, err)
+	assert.Nil(t, info)
+	assert.Equal(t, int32(maxAttempts), attempts.Load(), "pacer retries is the total number of attempts")
+
+	var gerr *googleapi.Error
+	require.ErrorAs(t, err, &gerr)
+	assert.Equal(t, http.StatusTooManyRequests, gerr.Code)
+	assert.True(t, fserrors.IsRetryError(err))
+}
+
+func TestResumableUploadInvalidSessionStopsRetrying(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		codes        []int
+		wantAttempts int32
+		wantCode     int
+	}{
+		{"404", []int{http.StatusNotFound}, 1, http.StatusNotFound},
+		{"410", []int{http.StatusGone}, 1, http.StatusGone},
+		{"429 then 404", []int{http.StatusTooManyRequests, http.StatusNotFound}, 2, http.StatusNotFound},
+		{"429 then 410", []int{http.StatusTooManyRequests, http.StatusGone}, 2, http.StatusGone},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				n := int(attempts.Add(1))
+				code := test.codes[min(n-1, len(test.codes)-1)]
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(code)
+				_, _ = fmt.Fprintf(w, "<html><body>upload error %d</body></html>", code)
+			}))
+			defer server.Close()
+
+			const content = "01234567"
+			f := newUploadRetryTestFs(server.Client(), len(content), 5)
+			rx := &resumableUpload{
+				f:             f,
+				remote:        "remote",
+				URI:           server.URL,
+				Media:         strings.NewReader(content),
+				MediaType:     "application/octet-stream",
+				ContentLength: int64(len(content)),
+			}
+			info, err := rx.Upload(context.Background())
+			require.Error(t, err)
+			assert.Nil(t, info)
+			assert.Equal(t, test.wantAttempts, attempts.Load())
+
+			var gerr *googleapi.Error
+			require.ErrorAs(t, err, &gerr)
+			assert.Equal(t, test.wantCode, gerr.Code)
+		})
+	}
+}
+
+func newUploadRetryTestFs(client *http.Client, chunkSize, retries int) *Fs {
+	f := &Fs{
+		pacer:  fs.NewPacer(context.Background(), pacer.NewGoogleDrive(pacer.MinSleep(time.Millisecond))),
+		client: client,
+	}
+	f.opt.ChunkSize = fs.SizeSuffix(chunkSize)
+	if retries > 0 {
+		f.pacer.SetRetries(retries)
+	}
+	return f
+}
