@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand"
 	"mime"
 	"net/http"
 	"os"
@@ -76,6 +78,11 @@ const (
 	listRGrouping    = 50   // number of IDs to search at once when using ListR
 	listRInputBuffer = 1000 // size of input buffer when using ListR
 	defaultXDGIcon   = "text-html"
+	// maxUnstructured429RetryAfter caps how long a bare HTTP 429 Retry-After
+	// header will be waited for before failing without retrying early.
+	maxUnstructured429RetryAfter      = 5 * time.Minute
+	defaultUnstructured429BaseBackoff = time.Second
+	unstructured429MaxShift           = 4
 )
 
 // Globals
@@ -856,28 +863,29 @@ type Options struct {
 
 // Fs represents a remote drive server
 type Fs struct {
-	name             string             // name of this remote
-	root             string             // the path we are working on
-	opt              Options            // parsed options
-	ci               *fs.ConfigInfo     // global config
-	features         *fs.Features       // optional features
-	svc              *drive.Service     // the connection to the drive server
-	v2Svc            *drive_v2.Service  // used to create download links for the v2 api
-	client           *http.Client       // authorized client
-	rootFolderID     string             // the id of the root folder
-	dirCache         *dircache.DirCache // Map of directory path to directory id
-	lastQuery        string             // Last query string to check in unit tests
-	pacer            *fs.Pacer          // To pace the API calls
-	exportExtensions []string           // preferred extensions to download docs
-	importMimeTypes  []string           // MIME types to convert to docs
-	isTeamDrive      bool               // true if this is a team drive
-	m                configmap.Mapper
-	grouping         int32                        // number of IDs to search at once in ListR - read with atomic
-	listRmu          *sync.Mutex                  // protects listRempties
-	listRempties     map[string]struct{}          // IDs of supposedly empty directories which triggered grouping disable
-	dirResourceKeys  *sync.Map                    // map directory ID to resource key
-	permissionsMu    *sync.Mutex                  // protect the below
-	permissions      map[string]*drive.Permission // map permission IDs to Permissions
+	name                       string             // name of this remote
+	root                       string             // the path we are working on
+	opt                        Options            // parsed options
+	ci                         *fs.ConfigInfo     // global config
+	features                   *fs.Features       // optional features
+	svc                        *drive.Service     // the connection to the drive server
+	v2Svc                      *drive_v2.Service  // used to create download links for the v2 api
+	client                     *http.Client       // authorized client
+	rootFolderID               string             // the id of the root folder
+	dirCache                   *dircache.DirCache // Map of directory path to directory id
+	lastQuery                  string             // Last query string to check in unit tests
+	pacer                      *fs.Pacer          // To pace the API calls
+	unstructured429BaseBackoff time.Duration      // Override base backoff for bare 429 in unit tests
+	exportExtensions           []string           // preferred extensions to download docs
+	importMimeTypes            []string           // MIME types to convert to docs
+	isTeamDrive                bool               // true if this is a team drive
+	m                          configmap.Mapper
+	grouping                   int32                        // number of IDs to search at once in ListR - read with atomic
+	listRmu                    *sync.Mutex                  // protects listRempties
+	listRempties               map[string]struct{}          // IDs of supposedly empty directories which triggered grouping disable
+	dirResourceKeys            *sync.Map                    // map directory ID to resource key
+	permissionsMu              *sync.Mutex                  // protect the below
+	permissions                map[string]*drive.Permission // map permission IDs to Permissions
 }
 
 type baseObject struct {
@@ -940,11 +948,125 @@ func (f *Fs) Features() *fs.Features {
 	return f.features
 }
 
-// parseRetryAfter returns the positive delay requested by a Retry-After header.
-func parseRetryAfter(header http.Header, now time.Time) (time.Duration, bool) {
+type retryAfterStatus int
+
+const (
+	retryAfterNone retryAfterStatus = iota
+	retryAfterValid
+	retryAfterTooLong
+)
+
+// unstructured429RetryError marks a bare HTTP 429 error whose retry backoff is
+// performed per call with context support instead of through the shared pacer
+// timer.
+type unstructured429RetryError struct {
+	error
+	retryAfter time.Duration
+}
+
+func (e *unstructured429RetryError) Unwrap() error {
+	return e.error
+}
+
+// driveCalculator wraps pacer.GoogleDrive so unstructured HTTP 429 retries do
+// not add a second, uncancellable sleep to the shared Fs pacer.
+type driveCalculator struct {
+	*pacer.GoogleDrive
+}
+
+func (c *driveCalculator) Calculate(state pacer.State) time.Duration {
+	var u429 *unstructured429RetryError
+	if errors.As(state.LastError, &u429) {
+		return 0
+	}
+	return c.GoogleDrive.Calculate(state)
+}
+
+func newDrivePacer(ctx context.Context, minSleep time.Duration, burst int) *fs.Pacer {
+	return fs.NewPacer(ctx, &driveCalculator{
+		GoogleDrive: pacer.NewGoogleDrive(pacer.MinSleep(minSleep), pacer.Burst(burst)),
+	})
+}
+
+func unstructured429Backoff(attempt int, base time.Duration, randInt63n func(int64) int64) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if base <= 0 {
+		base = defaultUnstructured429BaseBackoff
+	}
+	shift := min(attempt-1, unstructured429MaxShift)
+	delay := base << uint(shift)
+	if randInt63n != nil {
+		delay += time.Duration(randInt63n(int64(base)))
+	}
+	return delay
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// pacerCall executes fn through f.pacer while ensuring that retries triggered
+// by unstructured HTTP 429 responses actually wait before the next attempt,
+// respect context cancellation, and never sleep after retries are exhausted.
+func (f *Fs) pacerCall(ctx context.Context, fn pacer.Paced) error {
+	var (
+		pendingDelay time.Duration
+		u429Attempt  int
+	)
+	return f.pacer.Call(func() (bool, error) {
+		if pendingDelay > 0 {
+			delay := pendingDelay
+			pendingDelay = 0
+			fs.Debugf(f, "Unstructured HTTP 429, sleeping for %v before retry", delay)
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return false, err
+			}
+		}
+		retry, err := fn()
+		if !retry {
+			u429Attempt = 0
+			return false, err
+		}
+		var u429 *unstructured429RetryError
+		if errors.As(err, &u429) {
+			u429Attempt++
+			if u429.retryAfter > 0 {
+				pendingDelay = u429.retryAfter
+			} else {
+				pendingDelay = unstructured429Backoff(u429Attempt, f.unstructured429BaseBackoff, rand.Int63n)
+			}
+			if minSleep := time.Duration(f.opt.PacerMinSleep); minSleep > 0 && pendingDelay < minSleep {
+				pendingDelay = minSleep
+			}
+		} else {
+			u429Attempt = 0
+		}
+		return true, err
+	})
+}
+
+// parseRetryAfter parses a Retry-After header against now and classifies it as
+// missing/invalid, a valid delay within maxUnstructured429RetryAfter, or an
+// excessively long delay that must not be retried early.
+func parseRetryAfter(header http.Header, now time.Time) (time.Duration, retryAfterStatus) {
 	value := strings.TrimSpace(header.Get("Retry-After"))
 	if value == "" {
-		return 0, false
+		return 0, retryAfterNone
 	}
 	digitsOnly := true
 	for i := 0; i < len(value); i++ {
@@ -956,20 +1078,31 @@ func parseRetryAfter(header http.Header, now time.Time) (time.Duration, bool) {
 	if digitsOnly {
 		seconds, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
-			return 0, false
+			if errors.Is(err, strconv.ErrRange) {
+				return 0, retryAfterTooLong
+			}
+			return 0, retryAfterNone
+		}
+		if seconds <= 0 {
+			return 0, retryAfterNone
+		}
+		if seconds > int64(math.MaxInt64/time.Second) {
+			return 0, retryAfterTooLong
 		}
 		delay := time.Duration(seconds) * time.Second
-		if seconds <= 0 || delay <= 0 || delay/time.Second != time.Duration(seconds) {
-			return 0, false
+		if delay > maxUnstructured429RetryAfter {
+			return delay, retryAfterTooLong
 		}
-		return delay, true
+		return delay, retryAfterValid
 	}
-	if t, err := http.ParseTime(value); err == nil {
-		if delay := t.Sub(now); delay > 0 {
-			return delay, true
+	if t, err := http.ParseTime(value); err == nil && t.After(now) {
+		delay := t.Sub(now)
+		if delay > maxUnstructured429RetryAfter {
+			return delay, retryAfterTooLong
 		}
+		return delay, retryAfterValid
 	}
-	return 0, false
+	return 0, retryAfterNone
 }
 
 // shouldRetry determines whether a given err rates being retried
@@ -1009,10 +1142,20 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
 			}
 		} else if gerr.Code == http.StatusTooManyRequests {
 			// Google may answer with a bare HTML 429 that has no structured error details.
-			if retryAfter, ok := parseRetryAfter(gerr.Header, time.Now()); ok {
-				return true, pacer.RetryAfterError(err, retryAfter)
+			delay, status := parseRetryAfter(gerr.Header, time.Now())
+			switch status {
+			case retryAfterTooLong:
+				if delay > 0 {
+					fs.Errorf(f, "Received HTTP 429 with Retry-After %v exceeding maximum %v: %v", delay, maxUnstructured429RetryAfter, err)
+					return false, fserrors.NoRetryError(fmt.Errorf("unstructured HTTP 429 Retry-After %v exceeds maximum %v: %w", delay, maxUnstructured429RetryAfter, err))
+				}
+				fs.Errorf(f, "Received HTTP 429 with Retry-After exceeding maximum %v: %v", maxUnstructured429RetryAfter, err)
+				return false, fserrors.NoRetryError(fmt.Errorf("unstructured HTTP 429 Retry-After exceeds maximum %v: %w", maxUnstructured429RetryAfter, err))
+			case retryAfterValid:
+				return true, &unstructured429RetryError{error: err, retryAfter: delay}
+			default:
+				return true, &unstructured429RetryError{error: err}
 			}
-			return true, err
 		}
 	}
 	return false, err
@@ -1035,7 +1178,7 @@ func containsString(slice []string, s string) bool {
 
 // getFile returns drive.File for the ID passed and fields passed in
 func (f *Fs) getFile(ctx context.Context, ID string, fields googleapi.Field) (info *drive.File, err error) {
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		info, err = f.svc.Files.Get(ID).
 			Fields(fields).
 			SupportsAllDrives(true).
@@ -1181,7 +1324,7 @@ func (f *Fs) list(ctx context.Context, dirIDs []string, title string, directorie
 OUTER:
 	for {
 		var files *drive.FileList
-		err = f.pacer.Call(func() (bool, error) {
+		err = f.pacerCall(ctx, func() (bool, error) {
 			files, err = list.Fields(googleapi.Field(fields)).Context(ctx).Do()
 			return f.shouldRetry(ctx, err)
 		})
@@ -1442,7 +1585,7 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 		root:            root,
 		opt:             *opt,
 		ci:              ci,
-		pacer:           fs.NewPacer(ctx, pacer.NewGoogleDrive(pacer.MinSleep(opt.PacerMinSleep), pacer.Burst(opt.PacerBurst))),
+		pacer:           newDrivePacer(ctx, time.Duration(opt.PacerMinSleep), opt.PacerBurst),
 		m:               m,
 		grouping:        listRGrouping,
 		listRmu:         new(sync.Mutex),
@@ -1830,7 +1973,7 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Met
 			return nil, fmt.Errorf("create dir: failed to update metadata: %w", err)
 		}
 	}
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		info, err = f.svc.Files.Create(createInfo).
 			Fields(f.getFileFields(ctx)).
 			SupportsAllDrives(true).
@@ -1860,7 +2003,7 @@ func (f *Fs) updateDir(ctx context.Context, dirID string, metadata fs.Metadata) 
 	if err != nil {
 		return nil, fmt.Errorf("update dir: failed to update metadata from source object: %w", err)
 	}
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		info, err = f.svc.Files.Update(dirID, updateInfo).
 			Fields(f.getFileFields(ctx)).
 			SupportsAllDrives(true).
@@ -1918,7 +2061,7 @@ func (f *Fs) fetchFormats(ctx context.Context) {
 	fetchFormatsOnce.Do(func() {
 		var about *drive.About
 		var err error
-		err = f.pacer.Call(func() (bool, error) {
+		err = f.pacerCall(ctx, func() (bool, error) {
 			about, err = f.svc.About.Get().
 				Fields("exportFormats,importFormats").
 				Context(ctx).Do()
@@ -2700,7 +2843,7 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 		for _, info := range infos {
 			fs.Infof(srcDir, "merging %q", info.Name)
 			// Move the file into the destination
-			err = f.pacer.Call(func() (bool, error) {
+			err = f.pacerCall(ctx, func() (bool, error) {
 				_, err = f.svc.Files.Update(info.Id, nil).
 					RemoveParents(srcDir.ID()).
 					AddParents(dstDir.ID()).
@@ -2784,7 +2927,7 @@ func (f *Fs) DirSetModTime(ctx context.Context, dir string, modTime time.Time) e
 
 // delete a file or directory unconditionally by ID
 func (f *Fs) delete(ctx context.Context, id string, useTrash bool) error {
-	return f.pacer.Call(func() (bool, error) {
+	return f.pacerCall(ctx, func() (bool, error) {
 		var err error
 		if useTrash {
 			info := drive.File{
@@ -2947,7 +3090,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	var info *drive.File
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		copy := f.svc.Files.Copy(id, createInfo).
 			Fields(f.getFileFields(ctx)).
 			SupportsAllDrives(true).
@@ -3056,7 +3199,7 @@ func (f *Fs) CleanUp(ctx context.Context) error {
 		_, err = f.cleanupTeamDrive(ctx, "", directoryID)
 		return err
 	}
-	err := f.pacer.Call(func() (bool, error) {
+	err := f.pacerCall(ctx, func() (bool, error) {
 		err := f.svc.Files.EmptyTrash().Context(ctx).Do()
 		return f.shouldRetry(ctx, err)
 	})
@@ -3073,7 +3216,7 @@ func (f *Fs) teamDriveOK(ctx context.Context) (err error) {
 		return nil
 	}
 	var td *drive.Drive
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		td, err = f.svc.Drives.Get(f.opt.TeamDriveID).Fields("name,id,capabilities,createdTime,restrictions").Context(ctx).Do()
 		return f.shouldRetry(ctx, err)
 	})
@@ -3096,7 +3239,7 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	}
 	var about *drive.About
 	var err error
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		about, err = f.svc.About.Get().Fields("storageQuota").Context(ctx).Do()
 		return f.shouldRetry(ctx, err)
 	})
@@ -3177,7 +3320,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 	// Do the move
 	var info *drive.File
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		info, err = f.svc.Files.Update(shortcutID(srcObj.id), dstInfo).
 			RemoveParents(srcParentID).
 			AddParents(dstParents).
@@ -3219,7 +3362,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 		Type:               "anyone",
 	}
 
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		// TODO: On TeamDrives this might fail if lacking permissions to change ACLs.
 		// Need to either check `canShare` attribute on the object or see if a sufficient permission is already present.
 		_, err = f.svc.Permissions.Create(id, permission).
@@ -3263,7 +3406,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	patch := drive.File{
 		Name: dstLeaf,
 	}
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		_, err = f.svc.Files.Update(shortcutID(srcID), &patch).
 			RemoveParents(srcDirectoryID).
 			AddParents(dstDirectoryID).
@@ -3331,7 +3474,7 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 
 func (f *Fs) changeNotifyStartPageToken(ctx context.Context) (pageToken string, err error) {
 	var startPageToken *drive.StartPageToken
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacerCall(ctx, func() (bool, error) {
 		changes := f.svc.Changes.GetStartPageToken().SupportsAllDrives(true)
 		if f.isTeamDrive {
 			changes.DriveId(f.opt.TeamDriveID)
@@ -3350,7 +3493,7 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 	for {
 		var changeList *drive.ChangeList
 
-		err = f.pacer.Call(func() (bool, error) {
+		err = f.pacerCall(ctx, func() (bool, error) {
 			changesCall := f.svc.Changes.List(pageToken).
 				Fields("nextPageToken,newStartPageToken,changes(fileId,file(name,parents,mimeType))")
 			if f.opt.ListChunk > 0 {
@@ -3560,7 +3703,7 @@ func (f *Fs) makeShortcut(ctx context.Context, srcPath string, dstFs *Fs, dstPat
 	}
 
 	var info *drive.File
-	err = dstFs.pacer.Call(func() (bool, error) {
+	err = dstFs.pacerCall(ctx, func() (bool, error) {
 		info, err = dstFs.svc.Files.Create(createInfo).
 			Fields(partialFields).
 			SupportsAllDrives(true).
@@ -3584,7 +3727,7 @@ func (f *Fs) listTeamDrives(ctx context.Context) (drives []*drive.Drive, err err
 	var defaultFs Fs // default Fs with default Options
 	for {
 		var teamDrives *drive.DriveList
-		err = f.pacer.Call(func() (bool, error) {
+		err = f.pacerCall(ctx, func() (bool, error) {
 			teamDrives, err = listTeamDrives.Context(ctx).Do()
 			return defaultFs.shouldRetry(ctx, err)
 		})
@@ -3624,7 +3767,7 @@ func (f *Fs) unTrash(ctx context.Context, dir string, directoryID string, recurs
 				ForceSendFields: []string{"Trashed"}, // necessary to set false value
 				Trashed:         false,
 			}
-			err := f.pacer.Call(func() (bool, error) {
+			err := f.pacerCall(ctx, func() (bool, error) {
 				_, err := f.svc.Files.Update(item.Id, &update).
 					SupportsAllDrives(true).
 					Fields("trashed").
@@ -3733,7 +3876,7 @@ func (f *Fs) queryFn(ctx context.Context, query string, fn func(*drive.File)) (e
 	fields := fmt.Sprintf("files(%s),nextPageToken,incompleteSearch", f.getFileFields(ctx))
 	for {
 		var files *drive.FileList
-		err = f.pacer.Call(func() (bool, error) {
+		err = f.pacerCall(ctx, func() (bool, error) {
 			files, err = list.Fields(googleapi.Field(fields)).Context(ctx).Do()
 			return f.shouldRetry(ctx, err)
 		})
@@ -3783,7 +3926,7 @@ func (f *Fs) rescue(ctx context.Context, dirID string, delete bool) (err error) 
 			operations.SyncPrintf("%q, %q\n", item.Name, item.Id)
 		} else {
 			fs.Infof(item.Name, "Rescuing orphan %q", item.Id)
-			err = f.pacer.Call(func() (bool, error) {
+			err = f.pacerCall(ctx, func() (bool, error) {
 				_, err = f.svc.Files.Update(item.Id, nil).
 					AddParents(dirID).
 					Fields(f.getFileFields(ctx)).
@@ -4339,7 +4482,7 @@ func (o *baseObject) SetModTime(ctx context.Context, modTime time.Time) error {
 	}
 	// Set modified date
 	var info *drive.File
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacerCall(ctx, func() (bool, error) {
 		var err error
 		info, err = o.fs.svc.Files.Update(actualID(o.id), updateInfo).
 			Fields(partialFields).
@@ -4384,7 +4527,7 @@ func (o *baseObject) httpResponse(ctx context.Context, url, method string, optio
 		delete(req.Header, "Range")
 	}
 	o.addResourceKey(req.Header)
-	err = o.fs.pacer.Call(func() (bool, error) {
+	err = o.fs.pacerCall(ctx, func() (bool, error) {
 		res, err = o.fs.client.Do(req)
 		if err == nil {
 			err = googleapi.CheckResponse(res)
@@ -4480,7 +4623,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	}
 	if o.v2Download {
 		var v2File *drive_v2.File
-		err = o.fs.pacer.Call(func() (bool, error) {
+		err = o.fs.pacerCall(ctx, func() (bool, error) {
 			v2File, err = o.fs.v2Svc.Files.Get(actualID(o.id)).
 				Fields("downloadUrl").
 				SupportsAllDrives(true).
